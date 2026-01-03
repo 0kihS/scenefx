@@ -40,6 +40,25 @@
 #define DMABUF_FEEDBACK_DEBOUNCE_FRAMES  30
 #define HIGHLIGHT_DAMAGE_FADEOUT_TIME   250
 
+static void node_get_layout_info(struct wlr_scene_node *node, double *lx, double *ly, float *scale) {
+	if (node->parent == NULL) {
+		*lx = 0;
+		*ly = 0;
+		*scale = 1.0;
+		return;
+	}
+	*lx = node->x;
+	*ly = node->y;
+	*scale = node->scale;
+	struct wlr_scene_node *it = node;
+	while (it->parent != NULL) {
+		it = &it->parent->node;
+		*lx = it->x + *lx * it->scale;
+		*ly = it->y + *ly * it->scale;
+		*scale *= it->scale;
+	}
+}
+
 struct wlr_scene_tree *wlr_scene_tree_from_node(struct wlr_scene_node *node) {
 	assert(node->type == WLR_SCENE_NODE_TREE);
 	struct wlr_scene_tree *tree = wl_container_of(node, tree, node);
@@ -100,6 +119,7 @@ static void scene_node_init(struct wlr_scene_node *node,
 		.type = type,
 		.parent = parent,
 		.enabled = true,
+		.scale = 1.0,
 	};
 
 	wl_list_init(&node->link);
@@ -250,20 +270,24 @@ struct wlr_scene_tree *wlr_scene_tree_create(struct wlr_scene_tree *parent) {
 static void scene_node_get_size(struct wlr_scene_node *node, int *lx, int *ly);
 
 typedef bool (*scene_node_box_iterator_func_t)(struct wlr_scene_node *node,
-	int sx, int sy, void *data);
+	double sx, double sy, float scale, void *data);
 
 static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
-		scene_node_box_iterator_func_t iterator, void *user_data, int lx, int ly) {
+		scene_node_box_iterator_func_t iterator, void *user_data, double lx, double ly, float scale) {
 	if (!node->enabled) {
 		return false;
 	}
+
+	lx += node->x * scale;
+	ly += node->y * scale;
+	scale *= node->scale;
 
 	switch (node->type) {
 	case WLR_SCENE_NODE_TREE:;
 		struct wlr_scene_tree *scene_tree = wlr_scene_tree_from_node(node);
 		struct wlr_scene_node *child;
 		wl_list_for_each_reverse(child, &scene_tree->children, link) {
-			if (_scene_nodes_in_box(child, box, iterator, user_data, lx + child->x, ly + child->y)) {
+			if (_scene_nodes_in_box(child, box, iterator, user_data, lx, ly, scale)) {
 				return true;
 			}
 		}
@@ -273,11 +297,17 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
 	case WLR_SCENE_NODE_SHADOW:
 	case WLR_SCENE_NODE_BUFFER:;
 	case WLR_SCENE_NODE_BLUR:;
-		struct wlr_box node_box = { .x = lx, .y = ly };
-		scene_node_get_size(node, &node_box.width, &node_box.height);
+		int width, height;
+		scene_node_get_size(node, &width, &height);
+		struct wlr_box node_box = {
+			.x = floor(lx),
+			.y = floor(ly),
+			.width = ceil(lx + width * scale) - floor(lx),
+			.height = ceil(ly + height * scale) - floor(ly),
+		};
 
 		if (wlr_box_intersection(&node_box, &node_box, box) &&
-				iterator(node, lx, ly, user_data)) {
+				iterator(node, lx, ly, scale, user_data)) {
 			return true;
 		}
 		break;
@@ -288,16 +318,32 @@ static bool _scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box
 
 static bool scene_nodes_in_box(struct wlr_scene_node *node, struct wlr_box *box,
 		scene_node_box_iterator_func_t iterator, void *user_data) {
-	int x, y;
-	wlr_scene_node_coords(node, &x, &y);
+	double plx = 0, ply = 0;
+	float ps = 1.0;
+	if (node->parent) {
+		node_get_layout_info(&node->parent->node, &plx, &ply, &ps);
+	}
 
-	return _scene_nodes_in_box(node, box, iterator, user_data, x, y);
+	return _scene_nodes_in_box(node, box, iterator, user_data, plx, ply, ps);
 }
 
-static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
-		pixman_region32_t *opaque) {
+static void scene_node_opaque_region(struct wlr_scene_node *node, double x, double y,
+		float scale, pixman_region32_t *opaque) {
 	int width, height;
 	scene_node_get_size(node, &width, &height);
+	
+	// Visual range: [x, x + width * scale]
+	// Opaque integer range: [ceil(x), floor(x + width * scale)]
+	int ox1 = ceil(x);
+	int oy1 = ceil(y);
+	int ox2 = floor(x + width * scale);
+	int oy2 = floor(y + height * scale);
+
+	if (ox2 <= ox1 || oy2 <= oy1) {
+		pixman_region32_fini(opaque);
+		pixman_region32_init(opaque);
+		return;
+	}
 
 	if (node->type == WLR_SCENE_NODE_RECT) {
 		struct wlr_scene_rect *scene_rect = wlr_scene_rect_from_node(node);
@@ -310,13 +356,13 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 		}
 		if (!wlr_box_empty(&scene_rect->clipped_region.area)) {
 			pixman_region32_fini(opaque);
-			pixman_region32_init_rect(opaque, x, y, width, height);
+			pixman_region32_init_rect(opaque, ox1, oy1, ox2 - ox1, oy2 - oy1);
 
 			// Subtract the clipped region from a otherwise fully opaque rect
 			struct wlr_box *clipped = &scene_rect->clipped_region.area;
 			pixman_region32_t clipped_region;
-			pixman_region32_init_rect(&clipped_region, clipped->x + x, clipped->y + y,
-					clipped->width, clipped->height);
+			pixman_region32_init_rect(&clipped_region, floor(clipped->x * scale) + x, floor(clipped->y * scale) + y,
+					ceil(clipped->width * scale), ceil(clipped->height * scale));
 			pixman_region32_subtract(opaque, opaque, &clipped_region);
 			pixman_region32_fini(&clipped_region);
 			return;
@@ -343,6 +389,7 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 		if (!scene_buffer->buffer_is_opaque) {
 			pixman_region32_copy(opaque, &scene_buffer->opaque_region);
 			pixman_region32_intersect_rect(opaque, opaque, 0, 0, width, height);
+			wlr_region_scale(opaque, opaque, scale);
 			pixman_region32_translate(opaque, x, y);
 			return;
 		}
@@ -352,7 +399,7 @@ static void scene_node_opaque_region(struct wlr_scene_node *node, int x, int y,
 	}
 
 	pixman_region32_fini(opaque);
-	pixman_region32_init_rect(opaque, x, y, width, height);
+	pixman_region32_init_rect(opaque, ox1, oy1, ox2 - ox1, oy2 - oy1);
 }
 
 struct scene_update_data {
@@ -655,7 +702,7 @@ static void restack_xwayland_surface_below(struct wlr_scene_node *node) {
 #endif
 
 static bool scene_node_update_iterator(struct wlr_scene_node *node,
-		int lx, int ly, void *_data) {
+		double lx, double ly, float scale, void *_data) {
 	struct scene_update_data *data = _data;
 
 	if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
@@ -669,8 +716,14 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 		}
 	}
 
-	struct wlr_box box = { .x = lx, .y = ly };
-	scene_node_get_size(node, &box.width, &box.height);
+	int width, height;
+	scene_node_get_size(node, &width, &height);
+	struct wlr_box box = {
+		.x = floor(lx),
+		.y = floor(ly),
+		.width = ceil(lx + width * scale) - floor(lx),
+		.height = ceil(ly + height * scale) - floor(ly),
+	};
 
 	pixman_region32_subtract(&node->visible, &node->visible, data->update_region);
 	pixman_region32_union(&node->visible, &node->visible, data->visible);
@@ -686,7 +739,7 @@ static bool scene_node_update_iterator(struct wlr_scene_node *node,
 	if (data->calculate_visibility && !data->optimized_blur_dirty) {
 		pixman_region32_t opaque;
 		pixman_region32_init(&opaque);
-		scene_node_opaque_region(node, lx, ly, &opaque);
+		scene_node_opaque_region(node, lx, ly, scale, &opaque);
 		pixman_region32_subtract(data->visible, data->visible, &opaque);
 		pixman_region32_fini(&opaque);
 	}
@@ -718,23 +771,28 @@ static void scene_node_visibility(struct wlr_scene_node *node,
 }
 
 static void scene_node_bounds(struct wlr_scene_node *node,
-		int x, int y, pixman_region32_t *visible) {
+		double x, double y, float scale, pixman_region32_t *visible) {
 	if (!node->enabled) {
 		return;
 	}
+
+	x += node->x * scale;
+	y += node->y * scale;
+	scale *= node->scale;
 
 	if (node->type == WLR_SCENE_NODE_TREE) {
 		struct wlr_scene_tree *scene_tree = wlr_scene_tree_from_node(node);
 		struct wlr_scene_node *child;
 		wl_list_for_each(child, &scene_tree->children, link) {
-			scene_node_bounds(child, x + child->x, y + child->y, visible);
+			scene_node_bounds(child, x, y, scale, visible);
 		}
 		return;
 	}
 
 	int width, height;
 	scene_node_get_size(node, &width, &height);
-	pixman_region32_union_rect(visible, visible, x, y, width, height);
+	pixman_region32_union_rect(visible, visible, floor(x), floor(y),
+		ceil(x + width * scale) - floor(x), ceil(y + height * scale) - floor(y));
 }
 
 static void scene_update_region(struct wlr_scene *scene,
@@ -769,8 +827,8 @@ static void scene_node_update(struct wlr_scene_node *node,
 		pixman_region32_t *damage) {
 	struct wlr_scene *scene = scene_node_get_root(node);
 
-	int x, y;
-	if (!wlr_scene_node_coords(node, &x, &y)) {
+	int ix, iy;
+	if (!wlr_scene_node_coords(node, &ix, &iy)) {
 #if WLR_HAS_XWAYLAND
 		restack_xwayland_surface_below(node);
 #endif
@@ -793,7 +851,15 @@ static void scene_node_update(struct wlr_scene_node *node,
 	pixman_region32_t update_region;
 	pixman_region32_init(&update_region);
 	pixman_region32_copy(&update_region, damage);
-	scene_node_bounds(node, x, y, &update_region);
+
+	// Calculate parent's total scale and layout coordinates
+	double plx = 0, ply = 0;
+	float ps = 1.0;
+	if (node->parent) {
+		node_get_layout_info(&node->parent->node, &plx, &ply, &ps);
+	}
+
+	scene_node_bounds(node, plx, ply, ps, &update_region);
 
 	scene_update_region(scene, &update_region);
 	pixman_region32_fini(&update_region);
@@ -1357,8 +1423,18 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
 		return;
 	}
 
-	int lx, ly;
-	if (!wlr_scene_node_coords(&scene_buffer->node, &lx, &ly)) {
+	double lx, ly;
+	float total_scale;
+	node_get_layout_info(&scene_buffer->node, &lx, &ly, &total_scale);
+
+	bool enabled = true;
+	struct wlr_scene_node *it = &scene_buffer->node;
+	while (it != NULL) {
+		enabled = enabled && it->enabled;
+		it = it->parent ? &it->parent->node : NULL;
+	}
+
+	if (!enabled) {
 		return;
 	}
 
@@ -1382,11 +1458,11 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
 
 	float scale_x, scale_y;
 	if (scene_buffer->dst_width || scene_buffer->dst_height) {
-		scale_x = scene_buffer->dst_width / box.width;
-		scale_y = scene_buffer->dst_height / box.height;
+		scale_x = (scene_buffer->dst_width * total_scale) / box.width;
+		scale_y = (scene_buffer->dst_height * total_scale) / box.height;
 	} else {
-		scale_x = buffer->width / box.width;
-		scale_y = buffer->height / box.height;
+		scale_x = (buffer->width * total_scale) / box.width;
+		scale_y = (buffer->height * total_scale) / box.height;
 	}
 
 	pixman_region32_t trans_damage;
@@ -1431,13 +1507,13 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
 		pixman_region32_init(&cull_region);
 		pixman_region32_copy(&cull_region, &scene_buffer->node.visible);
 		scale_region(&cull_region, output_scale, true);
-		pixman_region32_translate(&cull_region, -lx * output_scale, -ly * output_scale);
+		pixman_region32_translate(&cull_region, floor(-lx * output_scale), floor(-ly * output_scale));
 		pixman_region32_intersect(&output_damage, &output_damage, &cull_region);
 		pixman_region32_fini(&cull_region);
 
 		pixman_region32_translate(&output_damage,
-			(int)round((lx - scene_output->x) * output_scale),
-			(int)round((ly - scene_output->y) * output_scale));
+			(int)floor((lx - scene_output->x) * output_scale),
+			(int)floor((ly - scene_output->y) * output_scale));
 		output_to_buffer_coords(&output_damage, scene_output->output);
 		scene_output_damage(scene_output, &output_damage);
 		pixman_region32_fini(&output_damage);
@@ -1468,14 +1544,33 @@ void wlr_scene_buffer_set_opaque_region(struct wlr_scene_buffer *scene_buffer,
 
 	pixman_region32_copy(&scene_buffer->opaque_region, region);
 
-	int x, y;
-	if (!wlr_scene_node_coords(&scene_buffer->node, &x, &y)) {
+	int ix, iy;
+	if (!wlr_scene_node_coords(&scene_buffer->node, &ix, &iy)) {
 		return;
 	}
 
 	pixman_region32_t update_region;
 	pixman_region32_init(&update_region);
-	scene_node_bounds(&scene_buffer->node, x, y, &update_region);
+
+	double parent_lx = 0, parent_ly = 0;
+	float parent_scale = 1.0;
+	if (scene_buffer->node.parent) {
+		struct wlr_scene_node *curr = &scene_buffer->node.parent->node;
+		parent_lx = curr->x;
+		parent_ly = curr->y;
+		float s = 1.0;
+		while (curr->parent != NULL) {
+			curr = &curr->parent->node;
+			parent_lx = curr->x + parent_lx * curr->scale;
+			parent_ly = curr->y + parent_ly * curr->scale;
+			s *= curr->scale;
+		}
+		parent_lx -= scene_buffer->node.parent->node.x * s;
+		parent_ly -= scene_buffer->node.parent->node.y * s;
+		parent_scale = s;
+	}
+
+	scene_node_bounds(&scene_buffer->node, parent_lx, parent_ly, parent_scale, &update_region);
 	scene_update_region(scene_node_get_root(&scene_buffer->node), &update_region);
 	pixman_region32_fini(&update_region);
 }
@@ -1653,6 +1748,15 @@ void wlr_scene_node_set_position(struct wlr_scene_node *node, int x, int y) {
 	scene_node_update(node, NULL);
 }
 
+void wlr_scene_node_set_scale(struct wlr_scene_node *node, float scale) {
+	if (node->scale == scale) {
+		return;
+	}
+
+	node->scale = scale;
+	scene_node_update(node, NULL);
+}
+
 void wlr_scene_node_place_above(struct wlr_scene_node *node,
 		struct wlr_scene_node *sibling) {
 	assert(node != sibling);
@@ -1730,21 +1834,19 @@ bool wlr_scene_node_coords(struct wlr_scene_node *node,
 		int *lx_ptr, int *ly_ptr) {
 	assert(node);
 
-	int lx = 0, ly = 0;
-	bool enabled = true;
-	while (true) {
-		lx += node->x;
-		ly += node->y;
-		enabled = enabled && node->enabled;
-		if (node->parent == NULL) {
-			break;
-		}
+	double lx, ly;
+	float scale;
+	node_get_layout_info(node, &lx, &ly, &scale);
 
-		node = &node->parent->node;
+	bool enabled = true;
+	struct wlr_scene_node *it = node;
+	while (it != NULL) {
+		enabled = enabled && it->enabled;
+		it = it->parent ? &it->parent->node : NULL;
 	}
 
-	*lx_ptr = lx;
-	*ly_ptr = ly;
+	*lx_ptr = floor(lx);
+	*ly_ptr = floor(ly);
 	return enabled;
 }
 
@@ -1782,11 +1884,11 @@ struct node_at_data {
 };
 
 static bool scene_node_at_iterator(struct wlr_scene_node *node,
-		int lx, int ly, void *data) {
+		double lx, double ly, float scale, void *data) {
 	struct node_at_data *at_data = data;
 
-	double rx = at_data->lx - lx;
-	double ry = at_data->ly - ly;
+	double rx = (at_data->lx - lx) / scale;
+	double ry = (at_data->ly - ly) / scale;
 
 	if (node->type == WLR_SCENE_NODE_BUFFER) {
 		struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
@@ -1819,16 +1921,28 @@ static bool scene_node_at_iterator(struct wlr_scene_node *node,
 
 struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
 		double lx, double ly, double *nx, double *ny) {
+	double nlx, nly;
+	float ns;
+	node_get_layout_info(node, &nlx, &nly, &ns);
+
+	// Convert relative coordinates to layout coordinates
+	// Note: nlx, nly are layout coordinates of 'node'.
+	// ns is the total scale applied to 'node' by its ancestors.
+	// But lx, ly are relative to 'node's origin.
+	// So we scale them by 'ns' to get the layout-relative offset.
+	double layout_x = nlx + lx * ns;
+	double layout_y = nly + ly * ns;
+
 	struct wlr_box box = {
-		.x = floor(lx),
-		.y = floor(ly),
+		.x = floor(layout_x),
+		.y = floor(layout_y),
 		.width = 1,
 		.height = 1
 	};
 
 	struct node_at_data data = {
-		.lx = lx,
-		.ly = ly
+		.lx = layout_x,
+		.ly = layout_y
 	};
 
 	if (scene_nodes_in_box(node, &box, scene_node_at_iterator, &data)) {
@@ -1847,7 +1961,8 @@ struct wlr_scene_node *wlr_scene_node_at(struct wlr_scene_node *node,
 struct render_list_entry {
 	struct wlr_scene_node *node;
 	bool highlight_transparent_region;
-	int x, y;
+	double x, y;
+	float scale;
 };
 
 static void scene_entry_render(struct render_list_entry *entry, const struct render_data *data) {
@@ -1864,19 +1979,26 @@ static void scene_entry_render(struct render_list_entry *entry, const struct ren
 		return;
 	}
 
-	int x = entry->x - data->logical.x;
-	int y = entry->y - data->logical.y;
+	double lx = entry->x;
+	double ly = entry->y;
+	double x = lx - data->logical.x;
+	double y = ly - data->logical.y;
+	float scale = entry->scale;
 
+	int width, height;
+	scene_node_get_size(node, &width, &height);
 	struct wlr_box dst_box = {
-		.x = x,
-		.y = y,
+		.x = floor(x),
+		.y = floor(y),
+		.width = ceil(x + width * scale) - floor(x),
+		.height = ceil(y + height * scale) - floor(y),
 	};
-	scene_node_get_size(node, &dst_box.width, &dst_box.height);
 	transform_output_box(&dst_box, data);
 
 	pixman_region32_t opaque;
 	pixman_region32_init(&opaque);
-	scene_node_opaque_region(node, x, y, &opaque);
+	scene_node_opaque_region(node, floor(x), floor(y), scale, &opaque);
+
 	logical_to_buffer_coords(&opaque, data, false);
 	pixman_region32_subtract(&opaque, &render_region, &opaque);
 
@@ -2430,7 +2552,7 @@ static bool scene_buffer_is_black_opaque(struct wlr_scene_buffer *scene_buffer) 
 }
 
 static bool construct_render_list_iterator(struct wlr_scene_node *node,
-		int lx, int ly, void *_data) {
+		double lx, double ly, float scale, void *_data) {
 	struct render_list_constructor_data *data = _data;
 
 	if (scene_node_invisible(node)) {
@@ -2482,6 +2604,7 @@ static bool construct_render_list_iterator(struct wlr_scene_node *node,
 		.node = node,
 		.x = lx,
 		.y = ly,
+		.scale = scale,
 		.highlight_transparent_region = data->highlight_transparent_region,
 	};
 
@@ -3018,10 +3141,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 			// that may have been omitted from the render list via the black
 			// rect optimization. In order to ensure we don't cull background
 			// rendering in that black rect region, consider the node's visibility.
-			pixman_region32_t opaque;
-			pixman_region32_init(&opaque);
-			scene_node_opaque_region(entry->node, entry->x, entry->y, &opaque);
-			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
+					pixman_region32_t opaque;
+					pixman_region32_init(&opaque);
+					scene_node_opaque_region(entry->node, entry->x, entry->y, entry->scale, &opaque);			pixman_region32_intersect(&opaque, &opaque, &entry->node->visible);
 
 			pixman_region32_translate(&opaque, -scene_output->x, -scene_output->y);
 			logical_to_buffer_coords(&opaque, &render_data, false);
