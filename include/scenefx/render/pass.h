@@ -7,7 +7,6 @@
 #include <wlr/render/swapchain.h>
 
 #include "render/egl.h"
-#include "scenefx/types/fx/clipped_region.h"
 #include "types/fx/clipped_region.h"
 
 struct fx_gles_render_pass {
@@ -95,7 +94,6 @@ struct fx_render_box_shadow_options {
 
 struct fx_render_blur_pass_options {
 	struct fx_render_texture_options tex_options;
-	pixman_region32_t *opaque_region;
 	struct fx_framebuffer *current_buffer;
 	struct blur_data *blur_data;
 	bool use_optimized_blur;

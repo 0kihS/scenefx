@@ -13,6 +13,7 @@
 #include <wlr/util/box.h>
 
 #include "render/fx_renderer/shaders.h"
+#include "render/tracy.h"
 
 struct fx_framebuffer;
 
@@ -172,16 +173,25 @@ struct fx_renderer {
 		PFNGLGETQUERYOBJECTIVEXTPROC glGetQueryObjectivEXT;
 		PFNGLGETQUERYOBJECTUI64VEXTPROC glGetQueryObjectui64vEXT;
 		PFNGLGETINTEGER64VEXTPROC glGetInteger64vEXT;
+		TRACY_FN(
+			PFNGLGETQUERYIVEXTPROC glGetQueryivEXT;
+		)
 	} procs;
 
 	struct {
 		struct quad_shader quad;
+		struct quad_shader quad_clip;
 		struct quad_grad_shader quad_grad;
 		struct quad_round_shader quad_round;
 		struct quad_grad_round_shader quad_grad_round;
+
 		struct tex_shader tex_rgba;
 		struct tex_shader tex_rgbx;
 		struct tex_shader tex_ext;
+		struct tex_shader tex_effects_rgba;
+		struct tex_shader tex_effects_rgbx;
+		struct tex_shader tex_effects_ext;
+
 		struct box_shadow_shader box_shadow;
 		struct blur_shader blur1;
 		struct blur_shader blur2;
@@ -195,6 +205,10 @@ struct fx_renderer {
 	// Set to true when 'wlr_renderer_begin_buffer_pass' is called instead of
 	// our custom 'fx_renderer_begin_buffer_pass' function
 	bool basic_renderer;
+
+	TRACY_FN(
+		struct tracy_data *tracy_data;
+	)
 };
 
 #endif
