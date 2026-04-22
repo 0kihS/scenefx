@@ -2743,6 +2743,13 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 		return SCANOUT_INELIGIBLE;
 	}
 
+	// Direct scanout bypasses scene composition. If a scene node is scaled,
+	// the compositor still needs to apply that transform, so scanout would
+	// use the unscaled buffer size and produce position-only movement.
+	if (entry->scale < 0.999f || entry->scale > 1.001f) {
+		return SCANOUT_INELIGIBLE;
+	}
+
 	// We want to ensure optimal buffer selection, but as direct-scanout can be enabled and disabled
 	// on a frame-by-frame basis, we wait for a few frames to send the new format recommendations.
 	// Maybe we should only send feedback in this case if tests fail.
